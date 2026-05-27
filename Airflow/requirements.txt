@@ -1,0 +1,11 @@
+pandas
+pyarrow
+boto3
+s3fs
+xgboost
+scikit-learn
+mlflow
+python-dotenv
+joblib
+apache-airflow-providers-apache-spark
+pyspark==3.5.0

@@ -1,0 +1,51 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.egg-info/
+venv/
+
+# Airflow
+Airflow/logs/
+Airflow/config/
+Airflow/plugins/__pycache__/
+
+# Spark
+spark-fraud-lab/spark-warehouse/
+
+# MLflow
+mlruns/
+
+# Mac
+.DS_Store
+
+# Env secrets
+.env
+*.env
+
+# IDE
+.vscode/
+.idea/
+
+# Data
+Raw_data/
+*.parquet
+*.csv
+
+# Kafka
+kafka-logs/
+
+# Docker
+*.pid
+
+# Terraform
+.terraform/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Secrets
+*.pem
+*.key
+*.crt

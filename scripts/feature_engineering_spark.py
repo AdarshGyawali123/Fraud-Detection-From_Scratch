@@ -1,5 +1,6 @@
 import sys
 import time
+import argparse
 
 from pyspark.sql import SparkSession
 from pyspark.sql.window import Window
@@ -10,14 +11,12 @@ from pyspark.sql.functions import (
     avg,
     max as spark_max,
 )
-from pyspark.ml import Pipeline
-from pyspark.ml.feature import StringIndexer, OneHotEncoder
 
 sys.path.append("/opt/spark/work-dir")
 
 from ETL.configs.configs import (
     SILVER_JOINED_TRAIN_PATH,
-    GOLD_TRAIN_PATH,
+    GOLD_PATH,
 )
 
 
@@ -62,15 +61,29 @@ def add_rolling_features(df):
     return df
 
 
-def run_feature_engineering():
+def parse_args():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--run-date", required=True)
+    return parser.parse_args()
+
+
+def run_feature_engineering(run_date: str):
     log_progress("Starting Spark feature engineering")
+    log_progress(f"Run date={run_date}")
+
+    silver_path = to_s3a_path(
+        SILVER_JOINED_TRAIN_PATH.format(run_date=run_date)
+    )
+
+    gold_path = to_s3a_path(
+        GOLD_PATH.format(run_date=run_date)
+    )
+
+    log_progress(f"Reading silver data from {silver_path}")
+    log_progress(f"Writing gold data to {gold_path}")
 
     spark = create_spark_session()
 
-    silver_path = to_s3a_path(SILVER_JOINED_TRAIN_PATH)
-    gold_path = to_s3a_path(GOLD_TRAIN_PATH)
-
-    log_progress(f"Reading silver data from {silver_path}")
     df = spark.read.parquet(silver_path)
 
     total_rows = df.count()
@@ -134,16 +147,18 @@ def run_feature_engineering():
 
         log_progress(f"{c}: unique_count={unique_count}")
 
-    log_progress(f"Low-cardinality columns={low_cardinality_cols}")
-    log_progress(f"High-cardinality columns={high_cardinality_cols}")
+    log_progress(f"Low-cardinality string columns kept={low_cardinality_cols}")
+    log_progress(f"High-cardinality string columns dropped={high_cardinality_cols}")
 
-    log_progress("Dropping high-cardinality string columns")
-    df = df.drop(*high_cardinality_cols)
+    if high_cardinality_cols:
+        log_progress("Dropping high-cardinality string columns")
+        df = df.drop(*high_cardinality_cols)
 
     log_progress("Filling nulls in low-cardinality string columns")
 
     for c in low_cardinality_cols:
-        df = df.fillna({c: "unknown"})
+        if c in df.columns:
+            df = df.fillna({c: "unknown"})
 
     remaining_numeric_cols = [
         c for c in numeric_cols
@@ -152,50 +167,18 @@ def run_feature_engineering():
 
     log_progress("Filling nulls in numeric columns")
 
-    df = df.fillna(
-        0,
-        subset=remaining_numeric_cols
-    )
-
-    log_progress("Building one-hot encoding pipeline")
-
-    indexers = [
-        StringIndexer(
-            inputCol=c,
-            outputCol=f"{c}_idx",
-            handleInvalid="keep"
+    if remaining_numeric_cols:
+        df = df.fillna(
+            0,
+            subset=remaining_numeric_cols
         )
-        for c in low_cardinality_cols
-    ]
 
-    encoders = [
-        OneHotEncoder(
-            inputCol=f"{c}_idx",
-            outputCol=f"{c}_ohe"
-        )
-        for c in low_cardinality_cols
-    ]
+    log_progress("Dropping ID column from Gold dataset")
 
-    pipeline = Pipeline(stages=indexers + encoders)
-
-    log_progress("Fitting one-hot encoding pipeline")
-    pipeline_model = pipeline.fit(df)
-
-    log_progress("Transforming dataframe")
-    df_encoded = pipeline_model.transform(df)
-
-    index_cols = [
-        f"{c}_idx"
-        for c in low_cardinality_cols
-    ]
-
-    log_progress("Dropping raw categorical and index columns")
-
-    df_gold = df_encoded.drop(
-        *low_cardinality_cols,
-        *index_cols,
-        id_col
-    )
+    if id_col in df.columns:
+        df_gold = df.drop(id_col)
+    else:
+        df_gold = df
 
     log_progress("Gold schema preview")
     df_gold.printSchema()
@@ -217,4 +200,5 @@ def run_feature_engineering():
 
 
 if __name__ == "__main__":
-    run_feature_engineering()
+    args = parse_args()
+    run_feature_engineering(args.run_date)

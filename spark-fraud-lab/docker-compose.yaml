@@ -1,64 +1,88 @@
+x-spark-env: &spark-env
+  AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID}
+  AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY}
+  AWS_SESSION_TOKEN: ${AWS_SESSION_TOKEN:-}
+  AWS_PROFILE: ${AWS_PROFILE:-default}
+  AWS_REGION: ${AWS_REGION:-us-east-1}
+  AWS_DEFAULT_REGION: ${AWS_DEFAULT_REGION:-us-east-1}
+  MLFLOW_TRACKING_URI: ${MLFLOW_TRACKING_URI}
+  MLFLOW_EXPERIMENT_NAME: ${MLFLOW_EXPERIMENT_NAME:-fraud-batch-retraining}
+  PYTHONPATH: /opt/spark/work-dir
+
+x-spark-common: &spark-common
+  build:
+    context: .
+    dockerfile: Dockerfile.spark
+  image: fraud-spark:3.5.0
+  volumes:
+    - ../:/opt/spark/work-dir
+    - ~/.aws:/home/spark/.aws:ro
+  environment:
+    <<: *spark-env
+  networks:
+    - spark-net
+
 services:
   spark-master:
-    build:
-      context: .
-      dockerfile: Dockerfile.spark
-    image: fraud-spark:3.5.0
+    <<: *spark-common
     container_name: spark-master
+    hostname: spark-master
+
     command: >
-      /opt/spark/bin/spark-class org.apache.spark.deploy.master.Master
+      /opt/spark/bin/spark-class
+      org.apache.spark.deploy.master.Master
       --host spark-master
+      --port 7077
+      --webui-port 8080
+
     ports:
       - "8081:8080"
       - "7077:7077"
-    volumes:
-      - ../:/opt/spark/work-dir
-      - ~/.aws:/home/spark/.aws:ro
-    environment:
-      - AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID}
-      - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY}
-      - AWS_PROFILE=default
-      - AWS_REGION=us-east-1
-      - AWS_DEFAULT_REGION=us-east-1
 
   spark-worker-1:
-    build:
-      context: .
-      dockerfile: Dockerfile.spark
-    image: fraud-spark:3.5.0
+    <<: *spark-common
     container_name: spark-worker-1
+    hostname: spark-worker-1
+
     depends_on:
       - spark-master
+
     command: >
-      /opt/spark/bin/spark-class org.apache.spark.deploy.worker.Worker
+      /opt/spark/bin/spark-class
+      org.apache.spark.deploy.worker.Worker
       spark://spark-master:7077
-    volumes:
-      - ../:/opt/spark/work-dir
-      - ~/.aws:/home/spark/.aws:ro
+      --webui-port 8081
+
+    ports:
+      - "8082:8081"
+
     environment:
-      - AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID}
-      - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY}
-      - AWS_PROFILE=default
-      - AWS_REGION=us-east-1
-      - AWS_DEFAULT_REGION=us-east-1  
+      <<: *spark-env
+      SPARK_WORKER_CORES: 2
+      SPARK_WORKER_MEMORY: 2g
 
   spark-worker-2:
-    build:
-      context: .
-      dockerfile: Dockerfile.spark
-    image: fraud-spark:3.5.0
+    <<: *spark-common
     container_name: spark-worker-2
+    hostname: spark-worker-2
+
     depends_on:
       - spark-master
+
     command: >
-      /opt/spark/bin/spark-class org.apache.spark.deploy.worker.Worker
+      /opt/spark/bin/spark-class
+      org.apache.spark.deploy.worker.Worker
       spark://spark-master:7077
-    volumes:
-      - ../:/opt/spark/work-dir
-      - ~/.aws:/home/spark/.aws:ro
+      --webui-port 8081
+
+    ports:
+      - "8083:8081"
+
     environment:
-      - AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID}
-      - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY}
-      - AWS_PROFILE=default
-      - AWS_REGION=us-east-1
-      - AWS_DEFAULT_REGION=us-east-1
+      <<: *spark-env
+      SPARK_WORKER_CORES: 2
+      SPARK_WORKER_MEMORY: 2g
+
+networks:
+  spark-net:
+    name: spark-net

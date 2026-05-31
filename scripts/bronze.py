@@ -1,16 +1,28 @@
 from pathlib import Path
+import argparse
 import sys
+
 import boto3
 from boto3.s3.transfer import TransferConfig
-import sys
+
 sys.path.append("/opt/spark/work-dir")
 
 from ETL.configs.configs import (
     AWS_REGION,
-    BRONZE_RAW_PREFIX,
     S3_BUCKET_NAME,
     LOCAL_RAW_DATA_PATH,
+    BRONZE_PREFIX,
 )
+
+
+def parse_args():
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--run-date",
+        required=True,
+        help="Logical dataset version date, for example 2026-05-24",
+    )
+    return parser.parse_args()
 
 
 s3_client = boto3.client("s3", region_name=AWS_REGION)
@@ -33,20 +45,34 @@ def progress_callback(bytes_amount):
 progress_callback.uploaded = 0
 
 
-def upload_raw_files_to_bronze():
+def build_bronze_raw_prefix(run_date: str) -> str:
+    return f"{BRONZE_PREFIX}/raw_ingested_at={run_date}"
+
+
+def upload_raw_files_to_bronze(run_date: str):
     local_raw_path = Path(LOCAL_RAW_DATA_PATH)
+    bronze_raw_prefix = build_bronze_raw_prefix(run_date)
 
     if not local_raw_path.exists():
-        raise FileNotFoundError(f"Local raw path does not exist: {local_raw_path}")
+        raise FileNotFoundError(
+            f"Local raw path does not exist: {local_raw_path}"
+        )
 
     print("\nStarting Bronze upload...")
+    print(f"Run date       : {run_date}")
     print(f"Local raw path : {local_raw_path}")
     print(f"S3 bucket      : {S3_BUCKET_NAME}")
-    print(f"S3 prefix      : {BRONZE_RAW_PREFIX}\n")
+    print(f"S3 prefix      : {bronze_raw_prefix}\n")
 
     csv_files = list(local_raw_path.glob("*.csv"))
 
+    if not csv_files:
+        raise FileNotFoundError(
+            f"No CSV files found in local raw path: {local_raw_path}"
+        )
+
     print(f"CSV files found: {len(csv_files)}")
+
     for f in csv_files:
         print(f" - {f.name}")
 
@@ -57,7 +83,7 @@ def upload_raw_files_to_bronze():
             continue
 
         relative_path = file_path.relative_to(local_raw_path)
-        s3_key = f"{BRONZE_RAW_PREFIX}/{relative_path}"
+        s3_key = f"{bronze_raw_prefix}/{relative_path}"
 
         print("\nUploading:")
         print(f"LOCAL: {file_path}")
@@ -77,10 +103,12 @@ def upload_raw_files_to_bronze():
         print("\nFinished file.")
 
     print("=" * 60)
-    print("Upload Complete.")
+    print("Bronze Upload Complete.")
+    print(f"Run Date: {run_date}")
     print(f"Total Files Uploaded: {uploaded_count}")
     print("=" * 60)
 
 
 if __name__ == "__main__":
-    upload_raw_files_to_bronze()
+    args = parse_args()
+    upload_raw_files_to_bronze(args.run_date)

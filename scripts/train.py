@@ -1,14 +1,16 @@
 import argparse
 import sys
+import json
 import tempfile
 from pathlib import Path
-from pyspark.ml.linalg import VectorUDT
+
 import mlflow
+from mlflow.models.signature import infer_signature
+
 from pyspark.sql import SparkSession
 from pyspark.ml import Pipeline
-from pyspark.ml.feature import VectorAssembler
+from pyspark.ml.feature import StringIndexer, OneHotEncoder, VectorAssembler
 from xgboost.spark import SparkXGBClassifier
-from mlflow.models.signature import infer_signature
 
 sys.path.append("/opt/spark/work-dir")
 
@@ -47,8 +49,8 @@ tracking_params = {
     "random_state": 42,
     "model_type": "SparkXGBClassifier",
     "metric_used_for_validation": "aucpr",
+    "pipeline_type": "StringIndexer_OneHotEncoder_VectorAssembler_XGBoost",
 }
-
 
 
 def train_model(run_date: str):
@@ -57,33 +59,72 @@ def train_model(run_date: str):
     mlflow.set_tracking_uri(MLFLOW_TRACKING_URI)
     mlflow.set_experiment(MLFLOW_EXPERIMENT_NAME)
 
-    gold_path = to_s3a_path(
+    train_path = to_s3a_path(
         GOLD_TRAIN_PATH.replace("{run_date}", run_date)
     )
 
-    print("Reading gold data with Spark:")
-    print(gold_path)
+    print("Reading training data with Spark:")
+    print(train_path)
 
-    df = spark.read.parquet(gold_path)
+    df_train = spark.read.parquet(train_path)
 
     label_col = "isfraud"
-    feature_cols = [c for c in df.columns if c != label_col]
 
-    ## THis part is only for infering signature from mlflow model signature. We will not use this for training or prediction.
-    vector_cols = [
-    field.name
-    for field in df.schema.fields
-    if isinstance(field.dataType, VectorUDT)
+    if label_col not in df_train.columns:
+        raise ValueError(
+            f"Label column '{label_col}' not found. "
+            f"Available columns: {df_train.columns}"
+        )
+
+    feature_cols = [
+        c for c in df_train.columns
+        if c != label_col
     ]
 
-    signature_cols = [
+    string_cols = [
+        field.name
+        for field in df_train.schema.fields
+        if field.dataType.simpleString() == "string"
+        and field.name in feature_cols
+    ]
+
+    numeric_cols = [
         c for c in feature_cols
-        if c not in vector_cols
+        if c not in string_cols
     ]
-    ##-------------------------------------------
+
+    print(f"Total feature columns: {len(feature_cols)}")
+    print(f"String columns: {len(string_cols)}")
+    print(f"Numeric columns: {len(numeric_cols)}")
+    print("String columns:", string_cols)
+
+    indexers = [
+        StringIndexer(
+            inputCol=c,
+            outputCol=f"{c}_idx",
+            handleInvalid="keep",
+        )
+        for c in string_cols
+    ]
+
+    encoders = [
+        OneHotEncoder(
+            inputCol=f"{c}_idx",
+            outputCol=f"{c}_ohe",
+            handleInvalid="keep",
+        )
+        for c in string_cols
+    ]
+
+    encoded_cols = [
+        f"{c}_ohe"
+        for c in string_cols
+    ]
+
+    assembler_input_cols = numeric_cols + encoded_cols
 
     assembler = VectorAssembler(
-        inputCols=feature_cols,
+        inputCols=assembler_input_cols,
         outputCol="features",
         handleInvalid="keep",
     )
@@ -100,32 +141,29 @@ def train_model(run_date: str):
         random_state=42,
     )
 
-    pipeline = Pipeline(stages=[assembler, xgb])
+    pipeline = Pipeline(
+        stages=indexers + encoders + [assembler, xgb]
+    )
 
-    train_df, test_df = df.randomSplit([0.8, 0.2], seed=42)
-
-    with mlflow.start_run(run_name=f"spark_xgboost_{run_date}") as run:
+    with mlflow.start_run(run_name=f"spark_xgboost_full_pipeline_{run_date}") as run:
         print("MLflow run_id:", run.info.run_id)
 
         mlflow.log_param("run_date", run_date)
-        mlflow.log_param("gold_path", gold_path)
+        mlflow.log_param("train_path", train_path)
         mlflow.log_params(tracking_params)
 
-        mlflow.log_param("num_feature_columns", len(feature_cols))
+        mlflow.log_param("num_feature_columns_before_encoding", len(feature_cols))
+        mlflow.log_param("num_string_columns", len(string_cols))
+        mlflow.log_param("num_numeric_columns", len(numeric_cols))
+        mlflow.log_param("num_assembler_input_columns", len(assembler_input_cols))
 
-        print("Training Spark XGBoost pipeline...")
-        fitted_pipeline = pipeline.fit(train_df)
+        print("Training full Spark ML pipeline...")
+        fitted_pipeline = pipeline.fit(df_train)
 
         print("Creating MLflow model signature...")
 
-        sample_spark_input = train_df.limit(5)
-
-        sample_input = sample_spark_input.select(signature_cols).toPandas()
-        print("Vector columns excluded from MLflow signature:")
-        print(vector_cols)
-
-        print("Feature columns used for MLflow signature:")
-        print(feature_cols)
+        sample_spark_input = df_train.select(feature_cols).limit(5)
+        sample_input = sample_spark_input.toPandas()
 
         pred_sample = (
             fitted_pipeline
@@ -136,7 +174,8 @@ def train_model(run_date: str):
 
         signature = infer_signature(sample_input, pred_sample)
 
-        print("Logging Spark pipeline model to MLflow...")
+        print("Logging full Spark pipeline model to MLflow...")
+
         mlflow.spark.log_model(
             spark_model=fitted_pipeline,
             artifact_path="model",
@@ -144,25 +183,69 @@ def train_model(run_date: str):
             input_example=sample_input,
         )
 
-        with tempfile.TemporaryDirectory() as tmpdir:
-            feature_file = Path(tmpdir) / "feature_columns.txt"
-            feature_file.write_text("\n".join(feature_cols))
+        training_manifest = {
+            "run_date": run_date,
+            "train_path": train_path,
+            "label_col": label_col,
+            "feature_cols_before_encoding": feature_cols,
+            "string_cols": string_cols,
+            "numeric_cols": numeric_cols,
+            "index_cols": [f"{c}_idx" for c in string_cols],
+            "encoded_cols": encoded_cols,
+            "assembler_input_cols": assembler_input_cols,
+            "features_col": "features",
+            "prediction_col": "prediction",
+            "pipeline_stages": [
+                "StringIndexer",
+                "OneHotEncoder",
+                "VectorAssembler",
+                "SparkXGBClassifier",
+            ],
+            "mlflow_run_id": run.info.run_id,
+        }
 
-            mlflow.log_artifact(
-                str(feature_file),
-                artifact_path="metadata"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmpdir = Path(tmpdir)
+
+            feature_columns_file = tmpdir / "feature_columns.json"
+            feature_columns_file.write_text(
+                json.dumps(feature_cols, indent=2)
             )
 
-        with tempfile.TemporaryDirectory() as tmpdir:
-            proof_file = Path(tmpdir) / "training_summary.txt"
-            proof_file.write_text(
-                f"Training completed for run_date={run_date}\n"
-                f"Gold path={gold_path}\n"
-                f"Run ID={run.info.run_id}\n"
-                f"Number of feature columns={len(feature_cols)}\n"
+            assembler_columns_file = tmpdir / "assembler_input_columns.json"
+            assembler_columns_file.write_text(
+                json.dumps(assembler_input_cols, indent=2)
             )
 
-            mlflow.log_artifact(str(proof_file), artifact_path="metadata")
+            training_manifest_file = tmpdir / "training_manifest.json"
+            training_manifest_file.write_text(
+                json.dumps(training_manifest, indent=2)
+            )
+
+            input_schema_file = tmpdir / "model_input_schema.json"
+            input_schema_file.write_text(
+                df_train.select(feature_cols).schema.json()
+            )
+
+            mlflow.log_artifact(str(feature_columns_file), artifact_path="metadata")
+            mlflow.log_artifact(str(assembler_columns_file), artifact_path="metadata")
+            mlflow.log_artifact(str(training_manifest_file), artifact_path="metadata")
+            mlflow.log_artifact(str(input_schema_file), artifact_path="metadata")
+
+        model_output_path = (
+            f"s3a://icee-fraud-detection-dataset/"
+            f"fraud-detection/ieee-cis/models/"
+            f"spark_xgboost_full_pipeline/run_date={run_date}"
+        )
+
+        print(f"Saving fitted pipeline to S3: {model_output_path}")
+
+        fitted_pipeline.write().overwrite().save(model_output_path)
+
+        mlflow.log_param("spark_model_path", model_output_path)
+
+        with open("/opt/spark/work-dir/latest_spark_model_path.txt", "w") as f:
+            f.write(model_output_path)
 
         print("Artifact URI:")
         print(mlflow.get_artifact_uri())

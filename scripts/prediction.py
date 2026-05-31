@@ -1,6 +1,6 @@
 import argparse
 import sys
-
+from pyspark.ml import PipelineModel
 import mlflow
 import mlflow.spark
 
@@ -22,7 +22,6 @@ from ETL.configs.configs import (
 def parse_args():
     parser = argparse.ArgumentParser()
     parser.add_argument("--run-date", required=True)
-    parser.add_argument("--model-uri", required=True)
     return parser.parse_args()
 
 
@@ -32,6 +31,17 @@ def create_spark_session():
         .appName("Fraud Detection Batch Prediction")
         .getOrCreate()
     )
+def to_s3a_path(path):
+    return path.replace("s3://", "s3a://")
+
+def get_latest_model_uri():
+    model_path_file = "/opt/spark/work-dir/latest_spark_model_path.txt"
+
+    with open(model_path_file, "r") as f:
+        model_path = f.read().strip()
+
+    return model_path
+
 
 
 def run_batch_prediction(run_date: str, model_uri: str):
@@ -40,7 +50,10 @@ def run_batch_prediction(run_date: str, model_uri: str):
     mlflow.set_tracking_uri(MLFLOW_TRACKING_URI)
     mlflow.set_experiment(MLFLOW_EXPERIMENT_NAME)
 
-    test_path = GOLD_TEST_PATH.replace("{run_date}", run_date)
+    # test_path = GOLD_TEST_PATH.replace("{run_date}", run_date)
+    test_path = to_s3a_path(
+    GOLD_TEST_PATH.format(run_date=run_date)
+    )
 
     print("Reading gold test dataset:")
     print(test_path)
@@ -49,30 +62,19 @@ def run_batch_prediction(run_date: str, model_uri: str):
 
     label_col = "isfraud"
 
-    feature_cols = [
-        c for c in df.columns
-        if c != label_col
-    ]
-
-    assembler = VectorAssembler(
-        inputCols=feature_cols,
-        outputCol="features",
-        handleInvalid="keep",
-    )
-
-    test_df = assembler.transform(df).select(
-        "features",
-        col(label_col).cast("double").alias(label_col),
-    )
-
-    print("Loading Spark ML model from MLflow:")
+    print("Loading Spark ML pipeline model from S3:")
     print(model_uri)
+    model = PipelineModel.load(model_uri)
 
-    model = mlflow.spark.load_model(model_uri)
 
     print("Running Spark batch predictions...")
 
-    predictions = model.transform(test_df)
+    predictions = model.transform(df)
+
+    predictions = predictions.withColumn(
+        label_col,
+        col(label_col).cast("double")
+    )
 
     predictions = predictions.withColumn(
         "fraud_probability",
@@ -90,6 +92,12 @@ def run_batch_prediction(run_date: str, model_uri: str):
         rawPredictionCol="fraud_probability",
         metricName="areaUnderPR",
     )
+
+    print("Some predictions and probabilities:")
+    predictions.select(
+        "probability",
+        "prediction"
+    ).show(5, truncate=False)
 
     roc_auc = roc_evaluator.evaluate(predictions)
     pr_auc = pr_evaluator.evaluate(predictions)
@@ -163,7 +171,8 @@ def run_batch_prediction(run_date: str, model_uri: str):
 
 if __name__ == "__main__":
     args = parse_args()
+    model_uri = get_latest_model_uri()
     run_batch_prediction(
         run_date=args.run_date,
-        model_uri=args.model_uri,
+        model_uri=model_uri,
     )
